@@ -280,6 +280,8 @@ personal to work. Use `ask` or `off` for that switch in advanced mode.
 rose usage             # every account, in your order, with bars
 rose dashboard         # the same, kept open and redrawn every 5 s (Ctrl-C to quit); -i 2 for every 2 s
 rose usage bar on      # also show every account's usage in the Claude status line (off: rose usage bar off)
+rose usage history     # the last 7 days per account (-d 1 for today, up to -d 30)
+rose usage history --html   # the same as a graph page, opened in your browser
 ```
 
 ```
@@ -300,6 +302,26 @@ Claude threshold). Only subscription logins report usage (API keys don't).
 **Dashboard:** `rose dashboard` (or `rose usage --watch`, or *Usage dashboard* in the `rose` menu)
 keeps the usage screen open in a terminal and redraws it every few seconds. Leave it running in a
 spare window or tmux pane. It shows new numbers as soon as any chat on any account reports them.
+
+**History:** every usage reading is also saved to `~/.local/share/rose/usage/history.jsonl`: when it
+changes, and every 5 minutes while a chat runs. 30 days are kept. `rose usage history` draws one line
+of marks per account and window, with the peak, the average 5-hour level, how often the limit was hit
+and the current level:
+
+```
+Usage history · last 7 days · each mark is the peak of 2.9 h · Claude threshold 95%
+
+                            Sat     Sun     Mon      Tue     Wed     Thu     Fri
+Claude · personal
+  5h                        ▁▂▂▄▄▂▂▁▁▁▂▁▃▅▇▇▂▂▁▃▁▂▃▃▃▄▄▃▃▁▄▁▁▂██▂▁▁▁▁▁▁▃▃▃▄▆▂▂  peak 100% · avg 26% · limit 1× · now 0%
+  week                      ▁▁▁▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▃▃▃▃▃▃▃▃▃▃▃▃▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄  peak 46% · now 46%
+```
+
+`--html` writes `usage/history.html`, a page with both windows as graphs (1, 7 or 30 days, values on
+hover, a table of daily peaks) and opens it. A level holds until the next reading and drops to 0 at its
+known reset time. Nothing polls, so an account's usage from elsewhere (claude.ai in a browser,
+another computer) shows up at its next chat here. Codex history is also read from the snapshots in
+Codex's own session files, so a Codex account has history from before rose recorded it.
 
 **In the status line:** with `rose usage bar on`, every Claude chat's status line shows each account's
 usage next to the 🌹 marker:
@@ -377,4 +399,5 @@ python3 ~/dev/rose/rose status                                 # try a change wi
   That is Claude Code's own session-owner check, and rose leaves it in place.
 - **Updates follow `main` on GitHub.** There are no signed releases or checksums, so you trust the
   repository and HTTPS.
-- **Not included:** codexx's Desktop app integration and web dashboard.
+- **Not included:** codexx's Desktop app integration and web dashboard. Usage history is recorded from
+  what chats report, not polled in the background like codexx's collector.

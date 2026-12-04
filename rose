@@ -217,6 +217,9 @@ def codex_usage(name):
         return cache.get('rec') or {}
     rec = codex_usage_scan(files)
     with contextlib.suppress(OSError):
+        old = cache.get('rec') or {}
+        if rec and rec.get('seen') != old.get('seen'):
+            history_add('codex:' + name, rec['seen'], {k: v for k, v in rec.items() if k != 'seen'})
         atomic_json(cache_file, {'key': key, 'rec': rec})
     return rec
 
@@ -386,7 +389,11 @@ def cmd_statusline(_argv):
                     rec[key] = {'used': float(w['used_percentage']), 'resets_at': w.get('resets_at')}
             old = claude_usage(name)
             changed = any(old.get(k) != rec.get(k) for k, _ in WINDOWS)
-            if changed or time.time() - old.get('seen', 0) > 60:
+            rec['history_at'] = old.get('history_at', 0)
+            if history_changed(old, rec) or rec['seen'] - rec['history_at'] >= HISTORY_EVERY:
+                history_add('claude:' + name, rec['seen'], {label: rec.get(key) for key, label in WINDOWS})
+                rec['history_at'] = rec['seen']
+            if changed or rec['history_at'] != old.get('history_at', 0) or time.time() - old.get('seen', 0) > 60:
                 atomic_json(usage_path(name), rec)
     original = (settings().get('statusline_original') or {}).get('command')
     out = ''
@@ -499,6 +506,8 @@ def cmd_usage(a):
         print(f"Usage in the Claude status line: {'on' if on else 'off'}" +
               (f'   e.g.  🌹 rose · personal │ {usage_brief(False)}' if on else '   (turn on: rose usage bar on)'))
         return 0
+    if a.action == 'history':
+        return cmd_history(a)
     if a.action == 'watch' or a.watch:
         return watch_usage(a.interval)
     show_usage()
@@ -534,6 +543,359 @@ def watch_usage(interval=5.0):
         if tty:
             sys.stdout.write('\x1b[?25h\x1b[?1049l')
             sys.stdout.flush()
+
+
+# ---------------------------------------------------------------- usage history
+#
+# Every usage observation (Claude: the status line; Codex: its session files) is appended to
+# usage/history.jsonl: {"t": ts, "a": "claude:work", "5h": [used %, resets_at], "week": [...]}.
+# A level between observations is the last one seen, and 0 once its known reset time has passed.
+# Nothing polls: idle accounts add nothing, which is right because their usage doesn't change
+# (except through other clients, like claude.ai in a browser, which shows at the next observation).
+
+HISTORY_EVERY = 300          # also record an unchanged level this often while chats run
+HISTORY_DAYS = 30            # kept on disk
+HISTORY_PRUNE_AT = 4 << 20   # bytes; rewrite the file without old rows past this size
+
+
+def history_path():
+    return ROOT / 'usage' / 'history.jsonl'
+
+
+def history_changed(old, new):
+    """A new level, or a new window (its reset time moved). Reset times that differ by
+    seconds are the same window reported twice."""
+    for key, _ in WINDOWS:
+        a, b = old.get(key) or {}, new.get(key) or {}
+        if a.get('used') != b.get('used') or abs(float(a.get('resets_at') or 0) - float(b.get('resets_at') or 0)) > 60:
+            return True
+    return False
+
+
+def history_add(acct, ts, wins):
+    """Append one observation. wins: {'5h': {'used': %, 'resets_at': ts}, 'week': ...}. Never raises."""
+    row = {'t': round(float(ts), 1), 'a': acct}
+    for label, w in (wins or {}).items():
+        if w and w.get('used') is not None:
+            reset = w.get('resets_at')
+            row[label] = [round(float(w['used']), 1), round(float(reset)) if reset else None]
+    if len(row) <= 2:
+        return
+    with contextlib.suppress(OSError, ValueError, TypeError):
+        path = history_path()
+        private_dir(path.parent)
+        with open(path, 'a') as f:            # one short line: an atomic append, safe across chats
+            f.write(json.dumps(row, separators=(',', ':')) + '\n')
+        if path.stat().st_size > HISTORY_PRUNE_AT:
+            history_prune()
+
+
+def history_prune(days=HISTORY_DAYS):
+    path = history_path()
+    cutoff = time.time() - days * 86400
+    with lock('history'):
+        keep = []
+        with contextlib.suppress(OSError):
+            for line in path.read_text().splitlines():
+                with contextlib.suppress(ValueError, TypeError, AttributeError):
+                    if json.loads(line).get('t', 0) >= cutoff:
+                        keep.append(line)
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix='.tmp-')
+        with os.fdopen(fd, 'w') as f:
+            f.write(''.join(line + '\n' for line in keep))
+        os.replace(tmp, path)
+
+
+def history_backfill_codex():
+    """Codex keeps every rate-limit snapshot in its session files: import the ones not seen yet,
+    so a Codex account has history from before rose recorded it. Remembers how far it got."""
+    recorded = None
+    for tool, name in accounts('codex'):
+        mark_file = ROOT / 'usage' / f'codex-{name}-history.json'
+        done = read_json(mark_file, {}).get('mtime', 0)
+        files = [p for p in session_files('codex', name) if p.stat().st_mtime > done]
+        if not files:
+            continue
+        if recorded is None:
+            recorded = history_samples()
+        have = {t for t, _ in recorded.get('codex:' + name, [])}   # already recorded live
+        latest, last = done, None
+        for path in sorted(files, key=lambda p: p.stat().st_mtime):
+            latest = max(latest, path.stat().st_mtime)
+            for item in jsonl_head(path, 64 << 20):
+                pl = item.get('payload') or {}
+                if item.get('type') != 'event_msg' or pl.get('type') != 'token_count' or not pl.get('rate_limits'):
+                    continue
+                seen = iso_ts(item.get('timestamp'))
+                if not seen or seen <= done or round(seen, 1) in have:
+                    continue
+                wins = {}
+                for key in ('primary', 'secondary'):
+                    w = pl['rate_limits'].get(key) or {}
+                    if w.get('used_percent') is None:
+                        continue
+                    mins = w.get('window_minutes')
+                    label = CODEX_WINDOWS.get(mins) or (f'{mins // 60}h' if mins and mins % 60 == 0 else key)
+                    reset = w.get('resets_at')
+                    if reset is None and w.get('resets_in_seconds') is not None:
+                        reset = seen + float(w['resets_in_seconds'])
+                    wins[label] = {'used': float(w['used_percent']), 'resets_at': reset}
+                sig = json.dumps(wins, sort_keys=True)
+                if wins and (last is None or sig != last[1] or seen - last[0] >= HISTORY_EVERY):
+                    history_add('codex:' + name, seen, wins)
+                    last = (seen, sig)
+        with contextlib.suppress(OSError):
+            atomic_json(mark_file, {'mtime': latest})
+
+
+def history_samples(since=0.0):
+    """{'claude:work': [(t, {'5h': (used, resets_at), ...}), ...]} sorted by time."""
+    out = {}
+    with contextlib.suppress(OSError):
+        with open(history_path(), errors='replace') as f:
+            for line in f:
+                with contextlib.suppress(ValueError, TypeError, AttributeError, IndexError):
+                    row = json.loads(line)
+                    t = float(row['t'])
+                    if t < since:
+                        continue
+                    wins = {k: (float(v[0]), float(v[1]) if v[1] else None)
+                            for k, v in row.items() if k not in ('t', 'a') and isinstance(v, list)}
+                    out.setdefault(row['a'], []).append((t, wins))
+    for rows in out.values():
+        rows.sort(key=lambda r: r[0])
+    return out
+
+
+def level_at(samples, label, t, times=None):
+    """The window's level at time t: the last observation before t, or 0 once its reset passed.
+    None before the first observation of that window."""
+    import bisect
+    times = times if times is not None else [s[0] for s in samples]
+    i = bisect.bisect_right(times, t) - 1
+    while i >= 0 and label not in samples[i][1]:
+        i -= 1
+    if i < 0:
+        return None
+    used, reset = samples[i][1][label]
+    return 0.0 if reset and t >= reset else used
+
+
+def history_grid(samples, label, start, end, columns):
+    """Peak level per column (the highest level reached within it), None where nothing is known."""
+    import bisect
+    times = [s[0] for s in samples]
+    step = (end - start) / columns
+    out = []
+    for c in range(columns):
+        a, b = start + c * step, start + (c + 1) * step
+        points = [a] + [t for t in times[bisect.bisect_left(times, a):bisect.bisect_left(times, b)]]
+        known = [v for v in (level_at(samples, label, t, times) for t in points) if v is not None]
+        out.append(max(known) if known else None)
+    return out
+
+
+def history_limit_hits(samples, label, since):
+    """How many distinct windows reached 100% (counted by their reset time)."""
+    return len({w[label][1] or round(t) for t, w in samples
+                if t >= since and label in w and w[label][0] >= 100})
+
+
+def history_labels(samples):
+    found = {k for _, w in samples for k in w}
+    return [k for k in ('5h', 'week') if k in found] + sorted(found - {'5h', 'week'})
+
+
+def history_axis(start, end, columns):
+    """Day names placed where each day starts, e.g. 'Mon     Tue     Wed'."""
+    axis = [' '] * columns
+    day = dt.datetime.fromtimestamp(start).replace(hour=0, minute=0, second=0, microsecond=0)
+    while True:
+        day += dt.timedelta(days=1)
+        t = day.timestamp()
+        if t >= end:
+            break
+        col = int((t - start) / (end - start) * columns)
+        text = day.strftime('%a' if end - start <= 8 * 86400 else '%d')
+        if col + len(text) <= columns and all(ch == ' ' for ch in axis[max(0, col - 1):col + len(text)]):
+            axis[col:col + len(text)] = text
+    return ''.join(axis)
+
+
+def show_history(days=7.0, width=None):
+    now = time.time()
+    start = now - days * 86400
+    history_backfill_codex()
+    data = history_samples(start - HISTORY_DAYS * 86400)   # earlier rows give the level at the start
+    limit = threshold('claude')
+    cols = width or max(24, min(96, shutil.get_terminal_size((100, 24)).columns - 42))
+    step_h = days * 24 / cols
+    span = f'{step_h:.1f} h' if step_h < 10 else f'{step_h / 24:.1f} days'
+    print(f'Usage history · last {days:g} day{"s" if days != 1 else ""} · each mark is the peak of {span}'
+          + (f' · Claude threshold {limit}%' if limit else '') + '\n')
+    print(f'{"":<28}{history_axis(start, now, cols)}')
+    shown = False
+    for tool, name in usage_accounts():
+        rows = data.get(f'{tool}:{name}') or []
+        print(f'{LABEL[tool]} · {name}')
+        if not rows:
+            print('  no history yet: it builds up while chats run on this account\n')
+            continue
+        shown = True
+        lim = limit if tool == 'claude' else None
+        for label in history_labels(rows):
+            grid = history_grid(rows, label, start, now, cols)
+            spark = ''.join('·' if v is None else paint(LEVELS[min(7, int(v / 12.5))], v, lim) for v in grid)
+            known = [v for v in grid if v is not None]
+            stats = []
+            if known:
+                stats.append(f'peak {max(known):.0f}%')
+                if label == '5h':
+                    stats.append(f'avg {sum(known) / len(known):.0f}%')
+                hits = history_limit_hits(rows, label, start)
+                if hits:
+                    stats.append(f'limit {hits}×')
+            current = level_at(rows, label, now)
+            if current is not None:
+                stats.append(f'now {current:.0f}%')
+            print(f'  {label:<6}{" " * 20}{spark}  {" · ".join(stats)}')
+        print()
+    print('· = nothing seen yet. Levels are what chats reported; usage from elsewhere (claude.ai, another\n'
+          'computer) appears at the account\'s next chat. Graph: rose usage history --html')
+    return shown
+
+
+def history_html(days=30.0):
+    """A self-contained page: one line per account, 5-hour and weekly windows, hover for values."""
+    now = time.time()
+    start = now - days * 86400
+    history_backfill_codex()
+    data = history_samples(start - HISTORY_DAYS * 86400)
+    columns = int(days * 24 * 4)          # 15-minute points
+    series = []
+    for tool, name in usage_accounts():
+        rows = data.get(f'{tool}:{name}') or []
+        if not rows:
+            continue
+        series.append({'name': f'{LABEL[tool]} · {name}',
+                       'windows': {label: history_grid(rows, label, start, now, columns)
+                                   for label in ('5h', 'week') if label in history_labels(rows)}})
+    payload = {'start': start, 'end': now, 'step': (now - start) / columns, 'series': series,
+               'threshold': threshold('claude'), 'generated': clock(now)}
+    page = HISTORY_PAGE.replace('/*DATA*/null', json.dumps(payload, ensure_ascii=False).replace('</', '<\\/'))
+    path = ROOT / 'usage' / 'history.html'
+    private_dir(path.parent)
+    path.write_text(page)
+    return path
+
+
+HISTORY_PAGE = r'''<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>rose · usage history</title>
+<style>
+.viz-root{color-scheme:light;--surface-1:#ffffff;--surface-2:#f5f5f4;--text-primary:#191919;--text-secondary:#666666;
+ --grid:#e6e6e6;--axis:#9c9c9c;--series-1:#257de0;--series-2:#f47230;--series-3:#00b894;--series-4:#f2a600;
+ --series-5:#ee7fac;--series-6:#008a17;--series-7:#6a4ce2;--series-8:#ec4647;--limit:#c03a2b}
+@media (prefers-color-scheme:dark){:root:where(:not([data-theme="light"])) .viz-root{color-scheme:dark;
+ --surface-1:#191919;--surface-2:#232323;--text-primary:#efefef;--text-secondary:#9c9c9c;--grid:#2e2e2e;--axis:#666666;
+ --series-1:#338ced;--series-2:#e76624;--series-3:#00a888;--series-4:#d28e05;--series-5:#e24d8b;--series-6:#0aac23;
+ --series-7:#9887ef;--series-8:#eb6263;--limit:#eb6263}}
+body{margin:0;font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+.viz-root{background:var(--surface-1);color:var(--text-primary);min-height:100vh;padding:28px 32px;box-sizing:border-box}
+h1{font-size:20px;margin:0 0 4px}h2{font-size:15px;margin:26px 0 6px}
+.muted{color:var(--text-secondary);font-size:12.5px}
+.controls{display:flex;gap:6px;margin:18px 0 4px;align-items:center;flex-wrap:wrap}
+.controls button{font:inherit;font-size:13px;border:1px solid var(--grid);background:var(--surface-1);color:var(--text-primary);
+ border-radius:7px;padding:4px 11px;cursor:pointer}
+.controls button[aria-pressed=true]{background:var(--surface-2);border-color:var(--axis);font-weight:600}
+.legend{display:flex;gap:16px;flex-wrap:wrap;margin:10px 0 0;font-size:13px}
+.key{display:inline-block;width:14px;height:2px;border-radius:1px;vertical-align:middle;margin-right:6px}
+.chart{position:relative;max-width:1100px}svg{width:100%;height:auto;display:block;overflow:visible}
+svg text{fill:var(--text-secondary);font-size:11px}
+.tip{position:absolute;pointer-events:none;background:var(--surface-1);border:1px solid var(--grid);border-radius:8px;
+ padding:7px 10px;font-size:12.5px;box-shadow:0 2px 10px rgba(0,0,0,.12);white-space:nowrap;display:none}
+.tip b{font-weight:650}.tip .row{display:flex;gap:8px;align-items:center}
+table{border-collapse:collapse;font-size:12.5px;margin-top:8px}th,td{padding:3px 12px 3px 0;text-align:right}
+th:first-child,td:first-child{text-align:left}details{margin-top:24px}summary{cursor:pointer;color:var(--text-secondary)}
+</style></head>
+<body><div class="viz-root">
+<h1>Usage history</h1>
+<div class="muted" id="sub"></div>
+<div class="controls" role="group" aria-label="Time range"><span class="muted">Range</span>
+ <button data-days="1">1 day</button><button data-days="7">7 days</button><button data-days="30">30 days</button></div>
+<div class="legend" id="legend"></div>
+<h2>5-hour window</h2><div class="chart" id="c-5h"></div>
+<h2>Weekly window</h2><div class="chart" id="c-week"></div>
+<p class="muted">Each point is the highest level in that 15 minutes. A level holds until the next observation and drops to 0 at
+ its known reset. Gaps mean nothing was seen yet. Usage from other clients (claude.ai, another computer) appears at that
+ account's next chat. The dashed line is the Claude threshold.</p>
+<details><summary>Table: daily peaks</summary><div id="table"></div></details>
+</div>
+<script>
+const D=/*DATA*/null;
+const $=id=>document.getElementById(id);
+const NS='http://www.w3.org/2000/svg';
+const el=(tag,attrs={},text)=>{const n=document.createElementNS(NS,tag);for(const[k,v]of Object.entries(attrs))n.setAttribute(k,v);if(text!=null)n.textContent=text;return n};
+const color=i=>`var(--series-${i%8+1})`;
+const W=1000,H=230,L=40,R=12,T=10,B=26;
+let days=7;
+const fmt=(t,long)=>new Date(t*1000).toLocaleString([],long?{weekday:'short',day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'}:days<=1?{hour:'2-digit',minute:'2-digit'}:{weekday:'short',day:'numeric'});
+$('sub').textContent=`Last observations ${D.generated} · ${D.series.length} account${D.series.length===1?'':'s'} with history`;
+const legend=$('legend');
+D.series.forEach((s,i)=>{const item=document.createElement('span');const k=document.createElement('span');k.className='key';k.style.background=color(i);item.append(k,document.createTextNode(s.name));legend.append(item)});
+function draw(win){
+ const box=$('c-'+win);box.replaceChildren();
+ const first=Math.max(0,Math.floor((D.end-days*86400-D.start)/D.step)),n=Math.round((D.end-D.start)/D.step);
+ const x=i=>L+(i-first)/(n-first)*(W-L-R),y=v=>T+(100-v)/100*(H-T-B);
+ const svg=el('svg',{viewBox:`0 0 ${W} ${H}`,role:'img','aria-label':`${win} usage per account`});
+ for(const v of[0,25,50,75,100]){svg.append(el('line',{x1:L,x2:W-R,y1:y(v),y2:y(v),stroke:'var(--grid)'}),el('text',{x:L-6,y:y(v)+4,'text-anchor':'end'},v+'%'))}
+ for(let j=0;j<=5;j++){const i=Math.round(first+(n-first)*j/5);svg.append(el('text',{x:x(i),y:H-6,'text-anchor':j===0?'start':j===5?'end':'middle'},fmt(D.start+i*D.step)))}
+ if(D.threshold)svg.append(el('line',{x1:L,x2:W-R,y1:y(D.threshold),y2:y(D.threshold),stroke:'var(--limit)','stroke-dasharray':'5 4','stroke-width':1.2}));
+ const shown=[];
+ D.series.forEach((s,si)=>{const vals=s.windows[win];if(!vals)return;shown.push([s,si,vals]);let d='',open=false;
+  for(let i=first;i<n;i++){const v=vals[i];if(v==null){open=false;continue}
+   d+=open?`H${x(i).toFixed(1)}V${y(v).toFixed(1)}`:`M${x(i).toFixed(1)} ${y(v).toFixed(1)}`;open=true}
+  svg.append(el('path',{d,fill:'none',stroke:color(si),'stroke-width':2,'stroke-linejoin':'round'}))});
+ if(!shown.length)svg.append(el('text',{x:W/2,y:H/2,'text-anchor':'middle'},'No observations yet. History builds up while chats run.'));
+ const hair=el('line',{y1:T,y2:H-B,stroke:'var(--axis)','stroke-dasharray':'3 3',visibility:'hidden'});svg.append(hair);
+ const dots=shown.map(([s,si])=>{const c=el('circle',{r:4,fill:color(si),stroke:'var(--surface-1)','stroke-width':2,visibility:'hidden'});svg.append(c);return c});
+ const tip=document.createElement('div');tip.className='tip';box.append(svg,tip);
+ svg.addEventListener('pointermove',e=>{const r=svg.getBoundingClientRect(),px=(e.clientX-r.left)/r.width*W;
+  const i=Math.max(first,Math.min(n-1,Math.round(first+(px-L)/(W-L-R)*(n-first))));
+  hair.setAttribute('x1',x(i));hair.setAttribute('x2',x(i));hair.setAttribute('visibility','visible');
+  tip.replaceChildren();const head=document.createElement('div');head.className='muted';head.textContent=fmt(D.start+i*D.step,true);tip.append(head);
+  shown.forEach(([s,si,vals],k)=>{const v=vals[i],row=document.createElement('div');row.className='row';const key=document.createElement('span');key.className='key';key.style.background=color(si);
+   const val=document.createElement('b');val.textContent=v==null?'—':Math.round(v)+'%';row.append(key,val,document.createTextNode(s.name));tip.append(row);
+   if(v==null)dots[k].setAttribute('visibility','hidden');else{dots[k].setAttribute('cx',x(i));dots[k].setAttribute('cy',y(v));dots[k].setAttribute('visibility','visible')}});
+  tip.style.display='block';const left=e.clientX-box.getBoundingClientRect().left;
+  tip.style.left=(left>box.clientWidth*0.6?left-tip.offsetWidth-14:left+14)+'px';tip.style.top='8px'});
+ svg.addEventListener('pointerleave',()=>{tip.style.display='none';hair.setAttribute('visibility','hidden');dots.forEach(d=>d.setAttribute('visibility','hidden'))});
+}
+function table(){
+ const perDay=Math.round(86400/D.step),n=Math.round((D.end-D.start)/D.step),first=Math.max(0,n-days*perDay);
+ const t=document.createElement('table'),head=t.insertRow();for(const h of['Day',...D.series.flatMap(s=>Object.keys(s.windows).map(w=>s.name+' · '+w))]){const th=document.createElement('th');th.textContent=h;head.append(th)}
+ for(let a=first;a<n;a+=perDay){const r=t.insertRow();r.insertCell().textContent=new Date((D.start+a*D.step)*1000).toLocaleDateString([],{weekday:'short',day:'numeric',month:'short'});
+  for(const s of D.series)for(const vals of Object.values(s.windows)){const known=vals.slice(a,a+perDay).filter(v=>v!=null);r.insertCell().textContent=known.length?Math.round(Math.max(...known))+'%':'—'}}
+ $('table').replaceChildren(t);
+}
+function render(){document.querySelectorAll('[data-days]').forEach(b=>b.setAttribute('aria-pressed',String(+b.dataset.days===days)));draw('5h');draw('week');table()}
+document.querySelectorAll('[data-days]').forEach(b=>b.onclick=()=>{days=+b.dataset.days;render()});
+render();
+</script></body></html>
+'''
+
+
+def cmd_history(a):
+    days = max(0.1, min(float(HISTORY_DAYS), float(a.days or (30 if a.html else 7))))
+    if a.html:
+        path = history_html(max(days, 30.0))
+        print(f'Usage history page: {path}')
+        opener = 'open' if sys.platform == 'darwin' else 'xdg-open'
+        if not a.no_open and sys.stdout.isatty() and shutil.which(opener):
+            subprocess.run([opener, str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return 0
+    show_history(days)
+    return 0
 
 
 # ---------------------------------------------------------------- "move" inside a chat
@@ -2380,7 +2742,8 @@ def menu():
             print(f"  {LABEL[tool]:<7} {', '.join(names) or '-'}   failover: {s['failover'].get(tool, 'ask')}")
         choice = pick('', [('claude', 'New Claude chat'), ('codex', 'New Codex chat'), ('resume', 'Resume a chat'),
                            ('move', 'Move a chat to another account'), ('status', 'Status'),
-                           ('dashboard', 'Usage dashboard (live)'), ('failover', 'Change failover mode'), ('add', 'Add an account')])
+                           ('dashboard', 'Usage dashboard (live)'), ('history', 'Usage history'),
+                           ('failover', 'Change failover mode'), ('add', 'Add an account')])
         if choice is None:
             return 0
         try:
@@ -2394,6 +2757,8 @@ def menu():
                 cmd_status(argparse.Namespace(fast=False))
             elif choice == 'dashboard':
                 watch_usage()
+            elif choice == 'history':
+                show_history()
             elif choice == 'failover':
                 tool = pick('Tool:', [(t, LABEL[t]) for t in TOOLS])
                 mode = tool and pick('Mode:', [(m, m) for m in MODES])
@@ -2480,11 +2845,15 @@ def parser():
     s.add_argument('value', nargs='*')
     s.set_defaults(fn=cmd_threshold)
     sub.add_parser('chat', help='new chat on the first available account in your order')
-    s = sub.add_parser('usage', help='usage per account; --watch: live dashboard; bar on|off: in the status line')
-    s.add_argument('action', nargs='?', choices=('install', 'uninstall', 'watch', 'bar'))
+    s = sub.add_parser('usage', help='usage per account; --watch: live dashboard; bar on|off: in the status line; '
+                                     'history [--html]: usage over time')
+    s.add_argument('action', nargs='?', choices=('install', 'uninstall', 'watch', 'bar', 'history'))
     s.add_argument('value', nargs='?')
     s.add_argument('-w', '--watch', action='store_true', help='keep the screen open and updating')
     s.add_argument('-i', '--interval', type=float, default=5, help='seconds between updates (default 5)')
+    s.add_argument('-d', '--days', type=float, help='history: how far back (default 7; at most 30)')
+    s.add_argument('--html', action='store_true', help='history: write a graph page and open it')
+    s.add_argument('--no-open', action='store_true', help='history: only write the page')
     s.set_defaults(fn=cmd_usage)
     s = sub.add_parser('dashboard', help='live usage dashboard for all accounts (same as rose usage --watch)')
     s.add_argument('-i', '--interval', type=float, default=5)
