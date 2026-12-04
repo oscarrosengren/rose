@@ -527,6 +527,73 @@ class RoseTest(unittest.TestCase):
                     'primary': {'used_percent': 80.0, 'window_minutes': 300, 'resets_at': reset}}}}) + '\n')
         self.assertIn('5h 80%', self.rose('status', '--fast').stdout)
 
+
+    def history_rows(self):
+        f = self.tmp / 'rose' / 'usage' / 'history.jsonl'
+        return [json.loads(x) for x in f.read_text().splitlines()] if f.exists() else []
+
+    def test_statusline_records_usage_history(self):
+        self.set_usage('work', 30, 10)
+        self.set_usage('work', 30, 10)                               # unchanged within 5 minutes: not repeated
+        self.set_usage('work', 45, 11)                               # changed: recorded
+        rows = self.history_rows()
+        self.assertEqual([(r['a'], r['5h'][0], r['week'][0]) for r in rows],
+                         [('claude:work', 30.0, 10.0), ('claude:work', 45.0, 11.0)])
+        self.assertTrue(rows[0]['5h'][1])                            # reset time kept
+        usage = self.tmp / 'rose' / 'usage' / 'claude-work.json'     # unchanged, but 5 minutes later: recorded
+        data = json.loads(usage.read_text())
+        data['history_at'] -= 301
+        data['seen'] -= 301
+        usage.write_text(json.dumps(data))
+        self.set_usage('work', 45, 11)
+        self.assertEqual(len(self.history_rows()), 3)
+
+    def test_usage_history_levels_resets_and_page(self):
+        now = time.time()
+        f = self.tmp / 'rose' / 'usage' / 'history.jsonl'
+        f.parent.mkdir(parents=True, exist_ok=True)
+        rows = [{'t': now - 3 * 86400, 'a': 'claude:work', '5h': [100, now - 3 * 86400 + 3600], 'week': [40, now + 86400]},
+                {'t': now - 3600, 'a': 'claude:work', '5h': [20, now + 3600], 'week': [55, now + 86400]},
+                {'t': now - 600, 'a': 'claude:gone', '5h': [5, None]}]   # removed account: ignored
+        f.write_text('\n'.join(json.dumps(r) for r in rows) + '\nnot json\n')
+        out = self.rose('usage', 'history').stdout
+        work = out[out.index('Claude · work'):]
+        self.assertIn('peak 100%', work)
+        self.assertIn('limit 1×', work)
+        self.assertIn('now 20%', work)                               # last seen
+        self.assertIn('now 55%', work)
+        self.assertNotIn('claude:gone', out)
+        self.assertIn('no history yet', out[out.index('Claude · personal'):])
+        # one day back: the 100% window reset long before, so its level is 0 until the next observation
+        day = self.rose('usage', 'history', '-d', '1').stdout
+        self.assertNotIn('peak 100%', day)
+        self.assertIn('peak 20%', day)
+        page = self.rose('usage', 'history', '--html', '--no-open').stdout
+        path = Path(page.split(': ', 1)[1].strip())
+        html = path.read_text()
+        self.assertIn('Claude · work', html)
+        self.assertNotIn('/*DATA*/null', html)
+
+    def test_codex_history_from_session_files(self):
+        d = self.home('codex', 'main') / 'sessions' / '2026' / '11' / '23'
+        d.mkdir(parents=True)
+        now = time.time()
+        iso = lambda t: time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(t))
+        events = [{'type': 'session_meta', 'timestamp': iso(now - 7200), 'payload': {'id': 'x', 'cwd': '/tmp'}}]
+        for i, pct in enumerate((10.0, 30.0, 60.0)):
+            events.append({'type': 'event_msg', 'timestamp': iso(now - 7200 + i * 1800), 'payload': {
+                'type': 'token_count', 'rate_limits': {
+                    'primary': {'used_percent': pct, 'window_minutes': 300, 'resets_at': now + 3600}}}})
+        (d / 'rollout-2026-11-23T10-00-00-x.jsonl').write_text('\n'.join(json.dumps(e) for e in events) + '\n')
+        self.rose('usage')                                           # live: the latest snapshot
+        out = self.rose('usage', 'history').stdout                   # history: every earlier one too
+        main = out[out.index('Codex · main'):]
+        self.assertIn('peak 60%', main)
+        self.assertEqual(sorted(r['5h'][0] for r in self.history_rows() if r['a'] == 'codex:main'),
+                         [10.0, 30.0, 60.0])                         # no duplicates
+        self.rose('usage', 'history')
+        self.assertEqual(len([r for r in self.history_rows() if r['a'] == 'codex:main']), 3)
+
     def test_statusline_shows_rose_marker_only_in_rose_chats(self):
         inp = self.statusline_input(10, 10)
         out = self.rose('statusline', input=inp, env={'ROSE_SESSION': 'claude:personal', 'ROSE_CHAT': 'excel-calcs'}).stdout
