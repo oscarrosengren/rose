@@ -40,6 +40,8 @@ prompt = args[-1] if args and not args[-1].startswith('-') and args[-1] != sid e
 with open(os.path.join(d, sid + '.jsonl'), 'a') as f:
     f.write(json.dumps({'type': 'user', 'cwd': cwd, 'sessionId': sid, 'timestamp': now(),
                         'message': {'role': 'user', 'content': prompt}}) + '\n')
+    if os.environ.get('FAKE_BUSY') and '--resume' not in args:
+        f.flush(); time.sleep(float(os.environ['FAKE_BUSY']))   # still working on the reply
     if os.environ.get('FAKE_TOUCH') and name in os.environ.get('FAKE_LIMITED', '').split(','):
         with open(os.environ['FAKE_TOUCH'], 'a') as code:
             code.write('\n# updated\n')
@@ -62,6 +64,9 @@ with open(os.path.join(d, sid + '.jsonl'), 'a') as f:
         f.write(json.dumps({'type': 'assistant', 'timestamp': now(), 'cwd': cwd,
                             'message': {'role': 'assistant', 'stop_reason': 'end_turn',
                                         'content': [{'type': 'text', 'text': 'ok'}]}}) + '\n')
+        if os.environ.get('FAKE_STAY') and '--resume' not in args:
+            f.flush()   # the reply is done; the TUI stays open waiting for the next prompt
+            time.sleep(float(os.environ['FAKE_STAY']))
         if os.environ.get('FAKE_CROSS') and name == os.environ.get('FAKE_CROSS_FROM') and '--resume' not in args:
             f.flush()   # the reply pushed usage past the threshold; the status line records it, the TUI stays open
             import subprocess
@@ -557,6 +562,42 @@ class RoseTest(unittest.TestCase):
         self.assertEqual(len(last['args']), 2)                       # resumed without a continue prompt
         rows = json.loads(self.rose('sessions', '--json', '--all').stdout)
         self.assertEqual([(x['account'], x['name']) for x in rows], [('personal', 'report')])
+
+
+    def test_move_all_restarts_every_open_chat_once_its_reply_is_done(self):
+        def start(prompt, **extra):
+            return subprocess.Popen([sys.executable, ROSE, 'claude', '-a', 'work', prompt], cwd=self.project,
+                                    env=dict(self.env, FAKE_STAY='30', **extra), stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        procs = [start('one'), start('two'), start('busy', FAKE_BUSY='5')]
+        for _ in range(100):
+            rows = json.loads(self.rose('sessions', '--json').stdout)
+            if sum(r['open'] for r in rows) == 3:
+                break
+            time.sleep(0.1)
+        out = self.rose('move', '--all', '--to', 'personal').stdout
+        self.assertIn('3 open chat(s) move to Claude · personal', out)
+        errs = [p.communicate(timeout=30)[1] for p in procs]
+        self.assertTrue(all('work → personal' in e for e in errs), errs)
+        sids = {r['title']: r['id'] for r in json.loads(self.rose('sessions', '--json').stdout)}
+        resumed = [c['args'][1] for c in self.calls() if c['account'] == 'personal' and c['args'][:1] == ['--resume']]
+        self.assertEqual(sorted(resumed), sorted(sids.values()))      # each chat resumed itself, none swapped
+        self.assertEqual({r['account'] for r in json.loads(self.rose('sessions', '--json').stdout)}, {'personal'})
+        busy = (self.home('claude', 'personal') / 'projects').glob(f"*/{sids['busy']}.jsonl")
+        self.assertIn('end_turn', next(busy).read_text())             # it finished its reply before moving
+
+    def test_move_all_without_open_chats_and_with_closed(self):
+        self.rose('claude', '-a', 'work', 'old task')
+        self.assertIn('No open chats to move', self.rose('move', '--all', '--to', 'personal').stdout)
+        out = self.rose('move', '--all', '--to', 'personal', '--closed').stdout
+        self.assertIn('1 closed chat(s) moved to Claude · personal', out)
+        self.assertEqual([r['account'] for r in json.loads(self.rose('sessions', '--json').stdout)], ['personal'])
+
+    def test_typing_move_all_in_a_chat(self):
+        r = self.rose('claude', '-a', 'work', env={'FAKE_MOVE': 'move all to personal', 'FAKE_MOVE_FROM': 'work'})
+        self.assertIn('moving this chat to Claude · personal (resuming there)… 0 other open chat(s) follow', Path(str(self.log) + '.hook').read_text())
+        self.assertIn('work → personal', r.stderr)
+        self.assertEqual(self.calls()[-1]['account'], 'personal')
 
     def test_typing_move_in_codex_hands_over_to_next_in_order(self):
         self.rose('order', 'codex:main', 'claude:work')

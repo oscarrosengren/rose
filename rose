@@ -538,7 +538,8 @@ def watch_usage(interval=5.0):
 
 # ---------------------------------------------------------------- "move" inside a chat
 
-MOVE_RE = re.compile(r'^\s*/?(?:rose\s+)?move(?:\s+(?:to\s+)?(?P<target>[A-Za-z0-9:_/.-]+))?\s*[.!]?\s*$', re.I)
+MOVE_RE = re.compile(r'^\s*/?(?:rose\s+)?move(?:\s+(?P<all>all))?'
+                     r'(?:\s+(?:to\s+)?(?P<target>[A-Za-z0-9:_/.-]+))?\s*[.!]?\s*$', re.I)
 
 
 def resolve_move_target(tool, name, word=None):
@@ -577,17 +578,26 @@ def cmd_hook(argv):
                 alive = True
         if not alive or ':' not in session:
             sid = str(data.get('session_id') or '')[:8] or '<chat>'
-            reason = (f"rose: this chat was not started with rose, so it can't move itself. Exit, then run "
-                      f"`rose move {sid}" + (f" --to {m.group('target')}" if m.group('target') else '') +
-                      f"` and `rose resume {sid}`.")
+            to = f" --to {m.group('target')}" if m.group('target') else ''
+            reason = (f"rose: this chat was not started with rose, so it can't move. `rose move --all{to}` "
+                      f"(in a terminal) moves every chat that was." if m.group('all') else
+                      f"rose: this chat was not started with rose, so it can't move itself. Exit, then run "
+                      f"`rose move {sid}{to}` and `rose resume {sid}`.")
         else:
             tool, name = session.split(':', 1)
             try:
                 target = resolve_move_target(tool, name, m.group('target'))
+                if m.group('all') and target[0] != tool:
+                    raise Error(f'move all stays within {LABEL[tool]}: name a {LABEL[tool]} account')
+                others = move_all(tool, target[1], quiet=True, skip=data.get('session_id'))[0] \
+                    if m.group('all') else []
                 atomic_json(ROOT / 'requests' / f'{launcher}.json',
                             {'target': list(target), 'session': data.get('session_id'), 'time': time.time()})
                 how = 'resuming there' if target[0] == tool else 'new chat there with this conversation'
                 reason = f'rose: moving this chat to {spec(target)} ({how})…'
+                if m.group('all'):
+                    reason += (f' {len(others)} other open chat(s) follow, each in its own window once its '
+                               f'reply is done.')
             except Error as e:
                 reason = f'rose: cannot move: {e}'
         print(json.dumps({'decision': 'block', 'reason': reason}, ensure_ascii=False))
@@ -595,12 +605,13 @@ def cmd_hook(argv):
 
 
 def take_request(pid):
+    """A pending move for the launcher `pid`: {'target': (tool, name), 'session': id or None}."""
     f = ROOT / 'requests' / f'{pid}.json'
     req = read_json(f, None)
     if req:
         with contextlib.suppress(OSError):
             f.unlink()
-        return tuple(req['target'])
+        return {'target': tuple(req['target']), 'session': req.get('session')}
     return None
 
 
@@ -1082,6 +1093,124 @@ def move(row, target, quiet=False, event='moved'):
         print(f"Moved {LABEL[tool]} chat {row['id'][:8]} from {source} to {target} (original kept).")
 
 
+# ---------------------------------------------------------------- moving every open chat
+
+NOT_A_TURN = ('<bash-', '<local-command', '<command-')   # '!' commands and slash commands, not a prompt
+
+
+def chat_idle(tool, path, quiet=2.0):
+    """True when nobody is waiting on this chat: its reply is finished (or stopped) and the file is quiet,
+    so restarting it on another account loses nothing."""
+    try:
+        if time.time() - Path(path).stat().st_mtime < quiet:
+            return False
+    except OSError:
+        return False
+    for item in reversed(jsonl_tail(Path(path), 131072)):
+        if tool == 'codex':
+            msg = codex_message(item)
+            if msg:
+                return msg[0] == 'assistant'
+            continue
+        if item.get('isSidechain') or item.get('type') not in ('user', 'assistant'):
+            continue
+        msg = item.get('message') or {}
+        if item.get('type') == 'assistant':
+            return msg.get('stop_reason') == 'end_turn' or bool(item.get('isApiErrorMessage'))
+        content = msg.get('content')
+        text = content if isinstance(content, str) else ' '.join(
+            str(c.get('text') or '') for c in content or [] if isinstance(c, dict) and c.get('type') == 'text')
+        if text.lstrip().startswith(NOT_A_TURN) or item.get('isMeta'):
+            continue
+        return '[Request interrupted by user' in text
+    return False
+
+
+def move_all(tool, target, source=None, include_closed=False, quiet=False, skip=None):
+    """Move every open rose chat of `tool` to `target`: each restarts there in its own window as soon as
+    its reply is done (a detached helper waits for that). Closed chats too with include_closed."""
+    if (tool, target) not in accounts(tool):
+        raise Error(f"no {LABEL[tool]} account '{target}'")
+    if not has_login(tool, target):
+        raise Error(f'{spec((tool, target))} is not signed in (rose login {tool} {target})')
+    rows = {r['id']: r for r in sessions(tool)}
+    jobs, outside, moved, failed = [], [], [], []
+    for rec in running_records():
+        row = rows.get(rec.get('sid') or '')
+        if rec.get('tool') != tool or rec.get('account') == target or (source and rec.get('account') != source):
+            continue
+        if not row or row['id'] == skip:
+            continue                      # nothing in it yet, or the chat that asked (it moves itself)
+        if not rec.get('launcher'):
+            outside.append(row)           # started by an older rose, which can't be told which chat to move
+            continue
+        jobs.append(dict(launcher=int(rec['launcher']), tool=tool, target=[tool, target], session=row['id'],
+                         path=row['path'], account=rec.get('account'), label=ref(row), title=row.get('title')))
+    if include_closed:
+        for row in rows.values():
+            if row['open'] or row['account'] == target or (source and row['account'] != source):
+                continue
+            try:
+                move(row, target, quiet=True)
+                moved.append(row)
+            except Error as e:
+                failed.append((row, str(e)))
+    if jobs:
+        f = private_dir(ROOT / 'deliveries') / f'{uuid.uuid4().hex[:12]}.json'
+        atomic_json(f, {'jobs': jobs, 'time': time.time()})
+        subprocess.Popen([sys.executable, str(SELF), '__deliver', str(f)], stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, start_new_session=True)
+        record('move_all', tool=tool, account=target, open=len(jobs), closed=len(moved))
+    if not quiet:
+        to = spec((tool, target))
+        for j in jobs:
+            print(f"  {j['label']:<10} {j['account']} → {target}   {clean(j['title'] or '', 50)}")
+        if jobs:
+            print(f'{len(jobs)} open chat(s) move to {to}: each restarts in its own window, same conversation, '
+                  f'as soon as its current reply is done.')
+        for row in outside:
+            print(f"  {ref(row)}: started with an older rose; type 'move to {target}' in it   "
+                  f"{clean(row.get('title') or '', 40)}")
+        if include_closed:
+            print(f'{len(moved)} closed chat(s) moved to {to} (originals kept).')
+        for row, err in failed:
+            print(f'  {ref(row)}: {err}')
+        if not jobs and not moved and not outside and not failed:
+            print(f'No open chats to move: none runs outside {to}. New chats: rose default {tool} {target}')
+    return jobs, moved
+
+
+def cmd_deliver(argv):
+    """Detached helper for move_all: ask each launcher to move its chat once the chat is idle."""
+    f = Path(argv[0])
+    jobs = (read_json(f, {}) or {}).get('jobs') or []
+    deadline = time.time() + 12 * 3600
+    try:
+        while jobs and time.time() < deadline:
+            left = []
+            for j in jobs:
+                try:
+                    os.kill(int(j['launcher']), 0)
+                except (OSError, ValueError):
+                    continue                                    # the chat was closed meanwhile
+                if not any(r.get('sid') == j['session'] for r in running_records()):
+                    continue                                    # it moved or ended on its own
+                if chat_idle(j['tool'], j['path']):
+                    atomic_json(ROOT / 'requests' / f"{j['launcher']}.json",
+                                {'target': j['target'], 'session': j['session'], 'time': time.time()})
+                    record('move_all_requested', tool=j['tool'], session=j['session'], account=j['target'][1],
+                           previous=j['account'])
+                else:
+                    left.append(j)
+            jobs = left
+            if jobs:
+                time.sleep(1)
+    finally:
+        with contextlib.suppress(OSError):
+            f.unlink()
+    return 0
+
+
 # ---------------------------------------------------------------- usage-limit detection
 
 ISO = re.compile(r'^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:?\d\d)?$')
@@ -1143,9 +1272,10 @@ def codex_limit(path, since):
 
 def current_transcript(tool, name, cwd, since, sid=None):
     """The chat a launched process is writing: the newest transcript touched since launch."""
-    home = account_home(tool, name)
     files = session_files(tool, name)
-    fresh = [p for p in files if p.stat().st_mtime >= since - 1]
+    others = {r['sid'] for r in running_records() if r.get('sid') and r.get('sid') != sid}
+    fresh = [p for p in files if p.stat().st_mtime >= since - 1    # not a chat another window is running
+             and not any(p.stem.endswith(o) for o in others)]
     if tool == 'claude':
         enc = re.sub(r'[^A-Za-z0-9]', '-', str(cwd))
         local = [p for p in fresh if p.parent.name == enc]
@@ -1154,11 +1284,14 @@ def current_transcript(tool, name, cwd, since, sid=None):
         fresh = [p for p in fresh if (codex_session(p, name) or {}).get('cwd') == str(cwd)] or fresh
     if fresh:
         return max(fresh, key=lambda p: p.stat().st_mtime)
-    if sid:
-        hits = list(home.glob(f'projects/*/{sid}.jsonl')) if tool == 'claude' else \
-            list((home / 'sessions').rglob(f'*{sid}.jsonl'))
-        return hits[0] if hits else None
-    return None
+    return transcript_for(tool, name, sid) if sid else None
+
+
+def transcript_for(tool, name, sid):
+    home = account_home(tool, name)
+    hits = list(home.glob(f'projects/*/{sid}.jsonl')) if tool == 'claude' else \
+        list((home / 'sessions').rglob(f'*{sid}.jsonl'))
+    return max(hits, key=lambda p: p.stat().st_mtime) if hits else None
 
 
 # ---------------------------------------------------------------- launching
@@ -1540,7 +1673,8 @@ def launch(tool, name, args, cwd=None, resume=None, prompt=None, mode=None, chat
             proc = subprocess.Popen(cmd, env=env, cwd=cwd)
         except FileNotFoundError:
             raise Error(f'{BINARY[tool]} not found on PATH')
-        register(proc.pid, tool=tool, account=name, sid=resume or new_sid, cwd=cwd, started=start)
+        register(proc.pid, tool=tool, account=name, sid=resume or new_sid, cwd=cwd, started=start,
+                 launcher=os.getpid())
         record('opened', tool=tool, account=name, session=resume or new_sid, cwd=cwd)
 
         def stop(proc=proc):
@@ -1556,7 +1690,10 @@ def launch(tool, name, args, cwd=None, resume=None, prompt=None, mode=None, chat
             ticks = 0
             while not done.wait(0.5):
                 ticks += 1
-                target = take_request(os.getpid())
+                req = take_request(os.getpid())
+                target = req and req['target']
+                if req:
+                    request['session'] = req['session']
                 path = None
                 if not target and tool == 'codex' and ticks % 2 == 0:
                     path = current_transcript(tool, name, cwd, start, sid)
@@ -1585,14 +1722,18 @@ def launch(tool, name, args, cwd=None, resume=None, prompt=None, mode=None, chat
             done.set()
             signal.signal(signal.SIGINT, old)
             unregister(proc.pid)
-        request.setdefault('target', take_request(os.getpid()))
+        if not request.get('target'):
+            req = take_request(os.getpid()) or {}
+            request.update(target=req.get('target'), session=req.get('session'))
         if killed.is_set():
             restore_terminal()
             rc = 0  # we closed it on purpose
         elif rc < 0:
             rc = 128 - rc
 
-        path = current_transcript(tool, name, cwd, start, resume or new_sid)
+        # a move names its chat; otherwise the newest transcript this window wrote
+        path = (request.get('session') and transcript_for(tool, name, request['session'])) or \
+            current_transcript(tool, name, cwd, start, resume or new_sid)
         sid = None
         if path:
             sid = path.stem if tool == 'claude' else (codex_session(path, name) or {}).get('id')
@@ -1894,6 +2035,22 @@ def resume_cmd(argv):
 
 
 def cmd_move(a):
+    if a.all:
+        if a.id:
+            raise Error('rose move --all moves every open chat; leave out the chat id')
+        tool = a.tool or (parse_spec(a.to)[0] if a.to and ':' in a.to else 'claude')
+        source = parse_spec(a.from_, tool)[1] if a.from_ else None
+        if a.to:
+            target = parse_spec(a.to, tool)[1]
+        else:   # the account with room first: signed in, no cooldown, under the threshold
+            options = sorted((n for _, n in accounts(tool) if n != source and has_login(tool, n)),
+                             key=lambda n: (not usable(tool, n), over_threshold(tool, n)))
+            target = options[0] if len(options) == 1 else \
+                pick('Move every open chat to:', [(n, n) for n in options]) if options else None
+        if not target:
+            raise Error('no account chosen')
+        move_all(tool, target, source, include_closed=a.closed)
+        return 0
     row = find_session(a.id, a.tool) if a.id else pick_session(a.tool)
     target = parse_spec(a.to, row['tool'])[1] if a.to else pick(
         'Move to:', [(n, n) for _, n in accounts(row['tool']) if n != row['account']])
@@ -2452,10 +2609,15 @@ def parser():
     s.add_argument('--clear', action='store_true')
     s.add_argument('--force', action='store_true', help='take the name from another chat')
     s.set_defaults(fn=cmd_name)
-    s = sub.add_parser('move', aliases=['switch'], help='move a chat to another account')
+    s = sub.add_parser('move', aliases=['switch'],
+                       help='move a chat to another account; --all: every open chat, without reopening')
     s.add_argument('id', nargs='?')
     s.add_argument('--to')
     s.add_argument('--tool', **t)
+    s.add_argument('--all', action='store_true',
+                   help='every open chat: each restarts on the account in its own window once its reply is done')
+    s.add_argument('--from', dest='from_', help='with --all: only chats on this account')
+    s.add_argument('--closed', action='store_true', help='with --all: also copy closed chats over')
     s.set_defaults(fn=cmd_move)
     sub.add_parser('failover', help='ask/auto/off for switching accounts; per switch in advanced mode')
     s = sub.add_parser('default', help='account to use when nothing else picks one')
@@ -2542,6 +2704,8 @@ def main(argv):
             return cmd_statusline(argv[1:])
         if c == 'hook':
             return cmd_hook(argv[1:])
+        if c == '__deliver':
+            return cmd_deliver(argv[1:])
         if c == '__continue':
             return cmd_continue(argv[1:])
         if c == '__emit':
