@@ -9,7 +9,7 @@ Claude and a ChatGPT account, and switch between them without logging out. Built
   Credentials are never shared.
 - **Choose the account yourself,** per chat, per terminal or per project folder, or let rose follow
   your order.
-- **Type `move` in a chat** to continue it on another account.
+- **Type `move` in a chat** to continue it on another account, or `move all` to move every open chat.
 - **Usage limits:** when an account runs out, the chat continues on the next one. rose can ask first,
   do it automatically, or do nothing.
 - **Usage overview** with bars for every account.
@@ -157,6 +157,12 @@ tools and permissions are unchanged. Their own subcommands (`rose claude mcp ...
   - **Codex:** rose notices the message in the chat log and closes Codex within about a second. Codex
     may start a reply first.
   - **In a chat started without rose,** `move` explains the `rose move` command instead.
+- **Move every open chat at once:** `rose move --all --to work` (or type `move all to work` in a chat).
+  You don't reopen anything: each open rose chat restarts on `work` in its own window, with its full
+  history, as soon as its current reply is done. A chat still working is left alone until it finishes.
+  `--from personal` limits it to one account, and `--closed` also copies closed chats over (closed chats
+  otherwise follow on `rose resume`). Claude Code can't change account inside a running app, so the
+  restart is still there: rose just does it for you.
 - **The in-app `/resume`** only lists the current account's chats. Use `rose resume` to see them all.
 
 ## Naming chats
