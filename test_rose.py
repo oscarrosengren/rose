@@ -37,7 +37,19 @@ cwd = os.getcwd()
 d = os.path.join(home, 'projects', re.sub(r'[^A-Za-z0-9]', '-', cwd)); os.makedirs(d, exist_ok=True)
 now = lambda: dt.datetime.now(dt.timezone.utc).isoformat().replace('+00:00', 'Z')
 prompt = args[-1] if args and not args[-1].startswith('-') and args[-1] != sid else 'hello from ' + name
+fork = None
+if os.environ.get('FAKE_FORK') and '--resume' in args:   # Claude copies a chat opened on another account
+    fork, sid = sid, str(uuid.uuid4())
+if os.environ.get('FAKE_NEIGHBOUR'):                     # another chat in the same folder hits its limit
+    with open(os.path.join(d, str(uuid.uuid4()) + '.jsonl'), 'w') as g:
+        g.write(json.dumps({'type': 'assistant', 'isApiErrorMessage': True, 'apiError': 'usage_limit_reached',
+                            'timestamp': now(), 'cwd': cwd, 'message': {'role': 'assistant', 'content': 'limit'}}) + '\n')
+    time.sleep(4)
 with open(os.path.join(d, sid + '.jsonl'), 'a') as f:
+    if fork:
+        f.write(json.dumps({'type': 'user', 'cwd': cwd, 'sessionId': sid, 'timestamp': now(),
+                            'forkedFrom': {'sessionId': fork, 'messageUuid': 'x'},
+                            'message': {'role': 'user', 'content': 'copied history'}}) + '\n')
     f.write(json.dumps({'type': 'user', 'cwd': cwd, 'sessionId': sid, 'timestamp': now(),
                         'message': {'role': 'user', 'content': prompt}}) + '\n')
     if os.environ.get('FAKE_TOUCH') and name in os.environ.get('FAKE_LIMITED', '').split(','):
@@ -205,6 +217,32 @@ class RoseTest(unittest.TestCase):
         cool = json.loads((self.tmp / 'rose' / 'cooldowns.json').read_text())
         self.assertIn('claude:work', cool)
         self.assertIn('auto_switched', self.rose('activity').stdout)
+
+    def test_limit_in_another_chat_in_the_same_folder_is_ignored(self):
+        self.rose('failover', 'claude', 'auto')
+        r = self.rose('claude', '-a', 'work', env={'FAKE_NEIGHBOUR': '1'})
+        self.assertNotIn('hit its', r.stderr)
+        self.assertEqual(len([c for c in self.calls() if c['tool'] == 'claude' and c['args'][:1] != ['auth']]), 1)
+
+    def test_name_follows_claudes_copy_on_another_account(self):
+        self.rose('claude', '-a', 'personal', '-n', 'report', 'hi')
+        self.rose('move', 'report', '--to', 'work')
+        self.rose('resume', 'report', env={'FAKE_FORK': '1'})
+        rows = [r for r in json.loads(self.rose('sessions', '--json').stdout) if r.get('name') == 'report']
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['account'], 'work')
+        self.assertNotEqual(rows[0]['id'], self.calls()[-1]['args'][1])   # the copy, not the original id
+
+    def test_chat_open_in_another_window_is_not_opened_twice(self):
+        self.rose('claude', '-a', 'personal', '-n', 'report', 'hi')
+        sid = json.loads(self.rose('sessions', '--json').stdout)[0]['id']
+        run = self.tmp / 'rose' / 'running'
+        run.mkdir(exist_ok=True)
+        (run / f'{os.getpid()}.json').write_text(json.dumps(
+            {'pid': os.getpid(), 'tool': 'claude', 'sid': sid, 'started': time.time()}))   # "another window"
+        r = self.rose('resume', 'report', check=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('already open in another rose window', r.stderr)
 
     def test_all_accounts_limited_stops(self):
         self.rose('failover', 'claude', 'auto')

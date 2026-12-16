@@ -373,8 +373,13 @@ python3 ~/dev/rose/rose status                                 # try a change wi
   once a reply has finished and reopens it on the next account.
 - **Handoffs between tools are a summary, not a resume.** The new tool gets the conversation text, but not
   the other tool's internal state.
-- **Claude may ask you to confirm** when a chat continues under a different account.
-  That is Claude Code's own session-owner check, and rose leaves it in place.
+- **Claude copies a chat that moves to another Claude account.** Each chat file records which account
+  started it. When it's opened on another account, Claude Code continues in a copy owned by that account
+  ("Copied to … The original stays with the account that started it"); older versions asked you to
+  confirm instead. rose follows the copy: the chat name, watching and later moves go with it.
+- **A chat is open in one rose window at a time.** Resuming a chat that's still open in another rose
+  window asks to close it there first. Two windows on one chat would both react to its limit or `move`.
+  Problems rose hits while watching a chat are written to `~/.local/share/rose/rose.log`.
 - **Updates follow `main` on GitHub.** There are no signed releases or checksums, so you trust the
   repository and HTTPS.
 - **Not included:** codexx's Desktop app integration and web dashboard.
