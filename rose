@@ -963,6 +963,40 @@ def running_records():
     return out
 
 
+def log(text):
+    """Problems rose hit while watching chats, for 'rose doctor'-style checks: ~/.local/share/rose/rose.log."""
+    with contextlib.suppress(OSError):
+        f = ROOT / 'rose.log'
+        if f.exists() and f.stat().st_size > 1_000_000:
+            f.replace(f.with_suffix('.log.old'))
+        with open(f, 'a') as out:
+            out.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} [{os.getpid()}] {text}\n")
+
+
+def close_other_copies(tool, sid):
+    """A chat open in two rose windows has two watchers: a limit or 'move' in one makes the other act too
+    (it may open the next account in a window you aren't looking at). So a chat is open in one place."""
+    others = [r for r in running_records() if r.get('tool') == tool and r.get('sid') == sid]
+    for r in others:
+        when = clock(float(r.get('started') or time.time()))
+        msg = f'this chat is already open in another rose window (since {when})'
+        if not sys.stdin.isatty():
+            raise Error(msg + '. Close it there first.')
+        if not ask(f'rose: {msg}. Close it there and continue here?', default=True):
+            raise Error('left it open in the other window')
+        log(f'closing {tool} {sid[:8]} pid {r["pid"]} (opened again in another window)')
+        for pid in (r.get('launcher'), r['pid']):   # the other rose first, so it doesn't react to the close
+            if pid:
+                with contextlib.suppress(OSError, ValueError):
+                    os.kill(int(pid), signal.SIGTERM)
+        for _ in range(50):
+            try:
+                os.kill(int(r['pid']), 0)
+            except OSError:
+                break
+            time.sleep(0.1)
+
+
 def register(pid, **fields):
     fields['pid'] = pid
     atomic_json(ROOT / 'running' / f'{pid}.json', fields)
@@ -1141,11 +1175,36 @@ def codex_limit(path, since):
     return None
 
 
+def mtime(p):
+    try:
+        return p.stat().st_mtime
+    except OSError:      # deleted or unreadable since it was listed
+        return 0.0
+
+
+def forked_from(path):
+    """The session a Claude chat file was copied from (Claude copies a chat that is opened on
+    another account than the one that started it), or None."""
+    with contextlib.suppress(OSError):
+        with open(path, errors='replace') as f:
+            m = re.search(r'"forkedFrom":\s*\{\s*"sessionId":\s*"([0-9a-f-]{36})"', f.read(262144))
+            return m.group(1) if m else None
+    return None
+
+
 def current_transcript(tool, name, cwd, since, sid=None):
-    """The chat a launched process is writing: the newest transcript touched since launch."""
+    """The chat a launched process is writing. Claude: the file of its session id, or Claude's copy of
+    it (opened on another account); never another chat that happens to be busy in the same folder.
+    Codex (id unknown for a new chat): the newest transcript in this folder touched since launch."""
     home = account_home(tool, name)
     files = session_files(tool, name)
-    fresh = [p for p in files if p.stat().st_mtime >= since - 1]
+    fresh = [p for p in files if mtime(p) >= since - 1]
+    if tool == 'claude' and sid:
+        mine = [p for p in fresh if p.stem == sid or forked_from(p) == sid]
+        if mine:
+            return max(mine, key=mtime)
+        hits = list(home.glob(f'projects/*/{sid}.jsonl'))
+        return hits[0] if hits else None
     if tool == 'claude':
         enc = re.sub(r'[^A-Za-z0-9]', '-', str(cwd))
         local = [p for p in fresh if p.parent.name == enc]
@@ -1153,7 +1212,7 @@ def current_transcript(tool, name, cwd, since, sid=None):
     elif fresh:
         fresh = [p for p in fresh if (codex_session(p, name) or {}).get('cwd') == str(cwd)] or fresh
     if fresh:
-        return max(fresh, key=lambda p: p.stat().st_mtime)
+        return max(fresh, key=mtime)
     if sid:
         hits = list(home.glob(f'projects/*/{sid}.jsonl')) if tool == 'claude' else \
             list((home / 'sessions').rglob(f'*{sid}.jsonl'))
@@ -1536,14 +1595,18 @@ def launch(tool, name, args, cwd=None, resume=None, prompt=None, mode=None, chat
         if shown:
             env['ROSE_CHAT'] = shown
         take_request(os.getpid())  # drop a stale request
+        if resume:
+            close_other_copies(tool, resume)
         try:
             proc = subprocess.Popen(cmd, env=env, cwd=cwd)
         except FileNotFoundError:
             raise Error(f'{BINARY[tool]} not found on PATH')
-        register(proc.pid, tool=tool, account=name, sid=resume or new_sid, cwd=cwd, started=start)
+        register(proc.pid, tool=tool, account=name, sid=resume or new_sid, cwd=cwd, started=start,
+                 launcher=os.getpid())
         record('opened', tool=tool, account=name, session=resume or new_sid, cwd=cwd)
 
         def stop(proc=proc):
+            log(f'closing {tool}:{name} pid {proc.pid} ({request.get("why") or request.get("target") or "limit"})')
             time.sleep(0.5)
             killed.set()
             with contextlib.suppress(OSError):
@@ -1556,27 +1619,37 @@ def launch(tool, name, args, cwd=None, resume=None, prompt=None, mode=None, chat
             ticks = 0
             while not done.wait(0.5):
                 ticks += 1
-                target = take_request(os.getpid())
-                path = None
-                if not target and tool == 'codex' and ticks % 2 == 0:
-                    path = current_transcript(tool, name, cwd, start, sid)
-                    target = path and codex_move_request(path, start, tool, name)
-                if target:
-                    request['target'] = target
-                    return stop()
-                if ticks % 4 == 0:
-                    path = path or current_transcript(tool, name, cwd, start, sid)
-                    if live_ok and path and time.time() - path.stat().st_mtime >= 2 and claude_turn_done(path):
-                        target = live_switch_target(tool, name, tried | {(tool, name)}, override)
-                        if target:                     # past the threshold, reply finished: move now
-                            request.update(target=target, why='threshold')
-                            return stop()
-                    if path and (claude_limit if tool == 'claude' else codex_limit)(path, start):
-                        plan = switch_targets(tool, name, tried | {(tool, name)}, override)
-                        if plan and plan[0][1] == 'auto':      # the next switch is automatic: do it now
-                            time.sleep(1)  # let the tool finish writing the error
-                            return stop()
-                        return                                  # ask: wait for the user to leave the chat
+                try:
+                    if watch_tick(ticks):
+                        return
+                except Exception as e:        # never let one bad tick end the watching
+                    log(f'watcher {tool}:{name}: {type(e).__name__}: {e}')
+
+        def watch_tick(ticks, tool=tool, name=name, start=start, sid=resume or new_sid, tried=frozenset(tried),
+                       live_ok=live_ok):
+            """One look: True once the watcher is done (it closed the chat, or is waiting for the user)."""
+            target = take_request(os.getpid())
+            path = None
+            if not target and tool == 'codex' and ticks % 2 == 0:
+                path = current_transcript(tool, name, cwd, start, sid)
+                target = path and codex_move_request(path, start, tool, name)
+            if target:
+                request['target'] = target
+                return stop() or True
+            if ticks % 4 == 0:
+                path = path or current_transcript(tool, name, cwd, start, sid)
+                if live_ok and path and time.time() - mtime(path) >= 2 and claude_turn_done(path):
+                    target = live_switch_target(tool, name, tried | {(tool, name)}, override)
+                    if target:                     # past the threshold, reply finished: move now
+                        request.update(target=target, why='threshold')
+                        return stop() or True
+                if path and (claude_limit if tool == 'claude' else codex_limit)(path, start):
+                    plan = switch_targets(tool, name, tried | {(tool, name)}, override)
+                    if plan and plan[0][1] == 'auto':      # the next switch is automatic: do it now
+                        time.sleep(1)  # let the tool finish writing the error
+                        return stop() or True
+                    return True                             # ask: wait for the user to leave the chat
+            return False
         threading.Thread(target=watch, daemon=True).start()
         old = signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl-C belongs to the TUI
         try:
@@ -1596,6 +1669,12 @@ def launch(tool, name, args, cwd=None, resume=None, prompt=None, mode=None, chat
         sid = None
         if path:
             sid = path.stem if tool == 'claude' else (codex_session(path, name) or {}).get('id')
+            if sid and resume and sid != resume:        # Claude continued in a copy (other account): the
+                old_name = chat_names().get(f'{tool}:{resume}')   # name follows the conversation
+                if old_name and not chat_names().get(f'{tool}:{sid}'):
+                    with contextlib.suppress(Error):
+                        set_chat_name(tool, resume, None)
+                        set_chat_name(tool, sid, old_name)
             if sid:
                 set_owner(tool, sid, name)
                 if chat_name and not chat_names().get(tool + ':' + sid):
